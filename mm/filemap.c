@@ -4342,6 +4342,24 @@ retry:
 		copied = copy_folio_from_iter_atomic(folio, offset, bytes, i);
 		flush_dcache_folio(folio);
 
+		if (copied > 0) {
+			// 1. 計算 Cacheline 範圍
+			int start_cl = offset / 64;
+			int end_cl = (offset + copied - 1) / 64;
+			int cl;
+			
+			// 2. 標記所有被修改的 Cacheline
+			for (cl = start_cl; cl <= end_cl; cl++) {
+				cobra_mark_cacheline_dirty(&folio->page, cl);
+			}
+			
+			// 3. 讀取並輸出至 dmesg
+			printk(KERN_INFO "[COBRA-POC][%s] File Offset: %lld, Page Offset: %zu, Copied: %zu bytes\n", 
+				current->comm, pos, offset, copied);
+			printk(KERN_INFO "[COBRA-POC][%s] Marked Cachelines: %d to %d, Current Bitmap: 0x%llx\n", 
+				current->comm, start_cl, end_cl, cobra_read_bitmap(&folio->page));
+		}
+
 		status = a_ops->write_end(iocb, mapping, pos, bytes, copied,
 						folio, fsdata);
 		if (unlikely(status != copied)) {

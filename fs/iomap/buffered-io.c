@@ -9,6 +9,7 @@
 #include <linux/swap.h>
 #include <linux/migrate.h>
 #include <linux/fserror.h>
+#include <linux/page_ext.h>
 #include "internal.h"
 #include "trace.h"
 
@@ -1156,6 +1157,26 @@ retry:
 			flush_dcache_folio(folio);
 
 		copied = copy_folio_from_iter_atomic(folio, offset, bytes, i);
+
+		/* =========================================
+         * COBRA POC 注入點 (iomap 現代檔案系統支援)
+         * ========================================= */
+        if (copied > 0) {
+            int start_cl = offset / 64;
+            int end_cl = (offset + copied - 1) / 64;
+            int cl;
+            
+            for (cl = start_cl; cl <= end_cl; cl++) {
+                cobra_mark_cacheline_dirty(&folio->page, cl);
+            }
+            
+            printk(KERN_INFO "[COBRA-POC][iomap][%s] File Offset: %lld, Page Offset: %zu, Copied: %zu bytes\n", 
+                   current->comm, pos, offset, copied);
+            printk(KERN_INFO "[COBRA-POC][iomap][%s] Marked Cachelines: %d to %d, Current Bitmap: 0x%llx\n", 
+                   current->comm, start_cl, end_cl, cobra_read_bitmap(&folio->page));
+        }
+        /* ========================================= */
+		
 		written = iomap_write_end(iter, bytes, copied, folio) ?
 			  copied : 0;
 

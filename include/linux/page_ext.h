@@ -187,6 +187,16 @@ static inline struct page_ext *page_ext_iter_get(const struct page_ext_iter *ite
 		__page_ext && __iter.index < __pgcount;          \
 		__page_ext = page_ext_iter_next(&__iter))
 
+/* ====================================== */
+/* COBRA Architecture Sub-page Tracking   */
+/* ====================================== */
+struct cobra_page_state {
+    u64 dirty_bitmap;
+};
+
+extern void cobra_mark_cacheline_dirty(struct page *page, int cacheline_index);
+extern u64 cobra_get_and_clear_bitmap(struct page *page);
+extern u64 cobra_read_bitmap(struct page *page);
 #else /* !CONFIG_PAGE_EXTENSION */
 struct page_ext;
 
@@ -224,5 +234,23 @@ static inline struct page_ext *page_ext_from_phys(phys_addr_t phys)
 static inline void page_ext_put(struct page_ext *page_ext)
 {
 }
+
+/* ============================================= */
+/* COBRA Null Function Defence (!PAGE_EXTENSION) */
+/* ============================================= */
+static inline void cobra_mark_cacheline_dirty(struct page *page, int cacheline_index)
+{
+}
+
+static inline u64 cobra_get_and_clear_bitmap(struct page *page)
+{
+    return 0;
+}
+
+static inline u64 cobra_read_bitmap(struct page *page) 
+{
+    return 0;
+}
+
 #endif /* CONFIG_PAGE_EXTENSION */
 #endif /* __LINUX_PAGE_EXT_H */
