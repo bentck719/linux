@@ -23,6 +23,7 @@
 #include <linux/pagemap.h>
 #include <linux/kernel_stat.h>
 #include <linux/string.h>
+#include <linux/io.h>
 #include <linux/init.h>
 #include <linux/completion.h>
 #include <linux/slab.h>
@@ -915,10 +916,56 @@ static void bio_set_ioprio(struct bio *bio)
  */
 void submit_bio(struct bio *bio)
 {
+	/* [COBRA] Ping-Pong Test: intercept small writes (<=4KB) and redirect to CXL */
+	if (bio_op(bio) == REQ_OP_WRITE && bio_sectors(bio) <= 8) {
+		void *cxl_ptr;
+		u8 dummy[64];
+
+		printk(KERN_INFO "[COBRA Software] PING! Intercepted small bio, size: %u bytes\n",
+		       bio->bi_iter.bi_size);
+
+		memset(dummy, 0xAA, sizeof(dummy));
+
+		cxl_ptr = memremap(0x100000000ULL, 64, MEMREMAP_WB);
+		if (cxl_ptr) {
+			memcpy(cxl_ptr, dummy, 64);
+			memunmap(cxl_ptr);
+		}
+
+		bio_endio(bio);
+		return;
+	}
+
 	if (bio_op(bio) == REQ_OP_READ) {
 		task_io_account_read(bio->bi_iter.bi_size);
 		count_vm_events(PGPGIN, bio_sectors(bio));
 	} else if (bio_op(bio) == REQ_OP_WRITE) {
+		struct bvec_iter iter;
+        struct bio_vec bvec;
+        int threshold = 32;
+
+        /* 雷達：印出是誰 (通常是 kworker) 觸發了落盤，以及總大小 */
+        printk_ratelimited(KERN_INFO "[COBRA-RADAR] Write BIO! Size: %u bytes, Task: %s\n", 
+                           bio->bi_iter.bi_size, current->comm);
+
+        bio_for_each_segment(bvec, bio, iter) {
+            struct page *page = bvec.bv_page;
+            u64 bitmap = cobra_get_and_clear_bitmap(page);
+
+            if (bitmap != 0) {
+                int dirty_count = hweight64(bitmap);
+                if (dirty_count <= threshold) {
+                    printk(KERN_INFO "[COBRA-POLICY] ROUTE -> BYTE PATH (CXL). Dirty CLs: %d, Bitmap: 0x%llx\n", 
+                           dirty_count, bitmap);
+                } else {
+                    printk(KERN_INFO "[COBRA-POLICY] ROUTE -> BLOCK PATH (NVMe). Dirty CLs: %d\n", 
+                           dirty_count);
+                }
+            } else {
+                /* 如果抓到寫入但沒有 Bitmap，可能被檔案系統背景機制替換了 */
+                printk_ratelimited(KERN_DEBUG "[COBRA-RADAR] Page found, but Bitmap is 0.\n");
+            }
+        }
 		count_vm_events(PGPGOUT, bio_sectors(bio));
 	}
 
