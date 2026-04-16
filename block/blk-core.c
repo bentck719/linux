@@ -51,6 +51,7 @@
 #include "blk-cgroup.h"
 #include "blk-throttle.h"
 #include "blk-ioprio.h"
+#include "../drivers/cobra/cobra_cxl.h"
 
 struct dentry *blk_debugfs_root;
 
@@ -916,57 +917,80 @@ static void bio_set_ioprio(struct bio *bio)
  */
 void submit_bio(struct bio *bio)
 {
-	/* [COBRA] Ping-Pong Test: intercept small writes (<=4KB) and redirect to CXL */
-	if (bio_op(bio) == REQ_OP_WRITE && bio_sectors(bio) <= 8) {
-		void *cxl_ptr;
-		u8 dummy[64];
-
-		printk(KERN_INFO "[COBRA Software] PING! Intercepted small bio, size: %u bytes\n",
-		       bio->bi_iter.bi_size);
-
-		memset(dummy, 0xAA, sizeof(dummy));
-
-		cxl_ptr = memremap(0x100000000ULL, 64, MEMREMAP_WB);
-		if (cxl_ptr) {
-			memcpy(cxl_ptr, dummy, 64);
-			memunmap(cxl_ptr);
-		}
-
-		bio_endio(bio);
-		return;
-	}
-
 	if (bio_op(bio) == REQ_OP_READ) {
 		task_io_account_read(bio->bi_iter.bi_size);
 		count_vm_events(PGPGIN, bio_sectors(bio));
 	} else if (bio_op(bio) == REQ_OP_WRITE) {
 		struct bvec_iter iter;
-        struct bio_vec bvec;
-        int threshold = 32;
+		struct bio_vec bvec;
+		const int threshold = 10;
+		bool route_to_cxl = true;
+		int total_dirty = 0;
 
-        /* 雷達：印出是誰 (通常是 kworker) 觸發了落盤，以及總大小 */
-        printk_ratelimited(KERN_INFO "[COBRA-RADAR] Write BIO! Size: %u bytes, Task: %s\n", 
-                           bio->bi_iter.bi_size, current->comm);
+		/* [COBRA-RADAR] 印出觸發落盤的 task 及 bio 大小 */
+		printk_ratelimited(KERN_INFO "[COBRA-RADAR] Write BIO! Size: %u bytes, Task: %s\n",
+				   bio->bi_iter.bi_size, current->comm);
 
-        bio_for_each_segment(bvec, bio, iter) {
-            struct page *page = bvec.bv_page;
-            u64 bitmap = cobra_get_and_clear_bitmap(page);
+		/*
+		 * 遍歷每個 page，從 page_ext 取出 cobra bitmap。
+		 * 只要有任一 page 的 dirty CL 數超過 threshold，或是
+		 * bitmap 為 0（非 filemap/iomap 路徑寫入，例如 metadata），
+		 * 就保守地走 block path（NVMe）。
+		 */
+		bio_for_each_segment(bvec, bio, iter) {
+			struct page *page = bvec.bv_page;
+			u64 bitmap = cobra_get_and_clear_bitmap(page);
 
-            if (bitmap != 0) {
-                int dirty_count = hweight64(bitmap);
-                if (dirty_count <= threshold) {
-                    printk(KERN_INFO "[COBRA-POLICY] ROUTE -> BYTE PATH (CXL). Dirty CLs: %d, Bitmap: 0x%llx\n", 
-                           dirty_count, bitmap);
-                } else {
-                    printk(KERN_INFO "[COBRA-POLICY] ROUTE -> BLOCK PATH (NVMe). Dirty CLs: %d\n", 
-                           dirty_count);
-                }
-            } else {
-                /* 如果抓到寫入但沒有 Bitmap，可能被檔案系統背景機制替換了 */
-                printk_ratelimited(KERN_DEBUG "[COBRA-RADAR] Page found, but Bitmap is 0.\n");
-            }
-        }
+			if (bitmap != 0) {
+				int dirty_count = hweight64(bitmap);
+
+				total_dirty += dirty_count;
+				printk(KERN_DEBUG "[COBRA-POLICY] Page bitmap: 0x%llx, dirty CLs: %d\n",
+				       bitmap, dirty_count);
+				if (dirty_count > threshold)
+					route_to_cxl = false;
+			} else {
+				/* bitmap 為 0：metadata 或已被前一次 writeback 清掉，走 block path */
+				printk_ratelimited(KERN_DEBUG "[COBRA-RADAR] Page bitmap is 0, forcing block path.\n");
+				route_to_cxl = false;
+			}
+		}
+
 		count_vm_events(PGPGOUT, bio_sectors(bio));
+
+		if (route_to_cxl) {
+			if (cobra_cxl_ready()) {
+				/*
+				 * [COBRA] BYTE PATH: 所有 page dirty CL 數都在 threshold 以內，
+				 * 且 CXL device 已完成 PCI probe 並 map。
+				 * 用 kmap_local_page() 取得每個 page 的 kernel VA，
+				 * 透過 cobra_cxl_write_sector() 以 memcpy_toio() 寫入 BAR0。
+				 * 完成後呼叫 bio_endio() 通知 FS「寫入已完成」，略過 NVMe。
+				 */
+				struct bvec_iter cxl_iter;
+				struct bio_vec   cxl_bvec;
+				sector_t sector = bio->bi_iter.bi_sector;
+
+				bio_for_each_segment(cxl_bvec, bio, cxl_iter) {
+					void *buf = kmap_local_page(cxl_bvec.bv_page);
+
+					cobra_cxl_write_sector(sector,
+							       buf + cxl_bvec.bv_offset,
+							       cxl_bvec.bv_len);
+					kunmap_local(buf);
+					sector += cxl_bvec.bv_len >> SECTOR_SHIFT;
+				}
+				printk(KERN_INFO "[COBRA-POLICY] ROUTE -> BYTE PATH (CXL). Total dirty CLs: %d\n",
+				       total_dirty);
+				bio_endio(bio);
+				return;
+			}
+			/* CXL 尚未就緒（開機早期），fallback 到 NVMe，不影響 FS 正確性 */
+			printk_ratelimited(KERN_WARNING "[COBRA] CXL not ready, fallback NVMe\n");
+		}
+
+		printk(KERN_INFO "[COBRA-POLICY] ROUTE -> BLOCK PATH (NVMe). Total dirty CLs: %d\n",
+		       total_dirty);
 	}
 
 	bio_set_ioprio(bio);

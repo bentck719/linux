@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: GPL-2.0
+config COBRA_CXL
+	bool "COBRA CXL device driver (gem5 CxlMemory)"
+	depends on PCI
+	default y
+	help
+	  Minimal PCI driver for the gem5 CxlMemory device (VendorID=0x8086,
+	  DeviceID=0x7890). Maps BAR0 and exports cobra_cxl_write_sector() so
+	  that blk-core can route dirty pages to the CXL byte path.
