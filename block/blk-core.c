@@ -902,6 +902,117 @@ static void bio_set_ioprio(struct bio *bio)
 	blkcg_set_ioprio(bio);
 }
 
+/* ================================================================
+ * COBRA Policy Engine — Block-Level I/O Router
+ *
+ * Reads the per-page sub-page dirty bitmap from page_ext, counts dirty
+ * cachelines (N), and routes the write BIO to either:
+ *   - CXL byte-path  : N ≤ effective_threshold  (low WA, DRAM latency)
+ *   - NVMe block-path: N > effective_threshold   (conventional, high WA)
+ *
+ * Dynamic threshold (N_base) is controlled by BWB fill watermarks:
+ *   fill > COBRA_WM_HIGH (85%): N_base → TIGHT (4),  start background GC
+ *   fill < COBRA_WM_MID  (70%): stop background GC
+ *   fill < COBRA_WM_LOW  (55%): N_base → RELAX (10)
+ *
+ * Threshold boost: during congestion, sparse pages (dirty_count ≤ N_base)
+ * receive effective_threshold = N_base + COBRA_THRESH_BOOST (+3), widening
+ * the CXL acceptance window so near-sparse writes are not starved by the
+ * tight congestion policy.
+ *
+ * Latency targets: CXL byte-path ≈ 212–326 ns; NVMe block-path ≈ 2280 ns.
+ * ================================================================ */
+
+/* BWB ring buffer is 256MB = 2^28 bytes. Capacity must stay a power-of-two
+ * so that cobra_fill_pct() can use a right-shift instead of a division. */
+#define COBRA_BWB_CAPACITY	(256ULL << 20)	/* 256 MB */
+#define COBRA_BWB_CAP_LOG2	28		/* log2(256 MB) */
+#define COBRA_WM_HIGH		85
+#define COBRA_WM_MID		70
+#define COBRA_WM_LOW		55
+#define COBRA_N_BASE_TIGHT	4
+#define COBRA_N_BASE_RELAX	10
+#define COBRA_THRESH_BOOST	3
+
+/*
+ * cobra_bwb_bytes: bytes currently "in-flight" in the BWB.
+ * cobra_n_base:    active N_base threshold (TIGHT=4 or RELAX=10).
+ * cobra_gc_active: 1 while background GC is running.
+ *
+ * POC note: cobra_bwb_bytes is decremented immediately after each
+ * CXL write completes (memcpy_toio is synchronous in gem5).  A future
+ * sprint will replace this with a delayed-drain model that tracks
+ * outstanding NAND-flush latency from SimpleSSD.
+ */
+static atomic64_t cobra_bwb_bytes  = ATOMIC64_INIT(0);
+static atomic_t   cobra_n_base     = ATOMIC_INIT(COBRA_N_BASE_RELAX);
+static atomic_t   cobra_gc_active  = ATOMIC_INIT(0);
+
+/* Returns BWB fill level as an integer percentage in [0, 100]. */
+static int cobra_fill_pct(void)
+{
+	s64 used = atomic64_read(&cobra_bwb_bytes);
+
+	if (used <= 0)
+		return 0;
+	if (used >= (s64)COBRA_BWB_CAPACITY)
+		return 100;
+	/*
+	 * No 64-bit overflow: used < 2^28, 100 < 2^7, product < 2^35.
+	 * Right-shift by log2(capacity) gives the exact percentage.
+	 */
+	return (int)((u64)used * 100 >> COBRA_BWB_CAP_LOG2);
+}
+
+/*
+ * cobra_update_watermarks - transition N_base and GC state from fill level.
+ *
+ * Uses atomic_xchg() on gc_active so that the "GC start" / "GC stop" log
+ * lines fire exactly once per transition rather than on every BIO.
+ */
+static void cobra_update_watermarks(int fill)
+{
+	if (fill > COBRA_WM_HIGH) {
+		/* Tight mode: constrict N_base and start background GC. */
+		atomic_set(&cobra_n_base, COBRA_N_BASE_TIGHT);
+		if (!atomic_xchg(&cobra_gc_active, 1))
+			printk_ratelimited(KERN_INFO
+				"[COBRA-GC] fill=%d%% >%d%% — N_base->%d, GC start\n",
+				fill, COBRA_WM_HIGH, COBRA_N_BASE_TIGHT);
+	} else if (fill < COBRA_WM_MID) {
+		/* Below mid-watermark: stop GC. */
+		if (atomic_xchg(&cobra_gc_active, 0))
+			printk_ratelimited(KERN_INFO
+				"[COBRA-GC] fill=%d%% <%d%% — GC stop\n",
+				fill, COBRA_WM_MID);
+		/* Below low-watermark: also relax N_base. */
+		if (fill < COBRA_WM_LOW)
+			atomic_set(&cobra_n_base, COBRA_N_BASE_RELAX);
+	}
+	/* Between WM_MID and WM_HIGH: hysteresis zone — N_base unchanged. */
+}
+
+/*
+ * cobra_page_threshold - compute the effective routing threshold for one page.
+ * @n_base:      current base threshold from the watermark state machine
+ * @dirty_count: number of dirty 64-byte cachelines in this page (0-64)
+ * @congested:   true when BWB fill exceeds COBRA_WM_HIGH
+ *
+ * During congestion a "sparse" page (dirty_count ≤ n_base) receives a +3
+ * boost so that near-full BWBs can still absorb small writes efficiently
+ * rather than sending them over the slower NVMe path unnecessarily.
+ *
+ * Without boost : threshold = n_base
+ * With boost    : threshold = n_base + COBRA_THRESH_BOOST
+ *   applied when : congested AND dirty_count ≤ n_base
+ */
+static int cobra_page_threshold(int n_base, int dirty_count, bool congested)
+{
+	if (congested && dirty_count <= n_base)
+		return n_base + COBRA_THRESH_BOOST;
+	return n_base;
+}
+
 /**
  * submit_bio - submit a bio to the block device layer for I/O
  * @bio: The &struct bio which describes the I/O
@@ -922,54 +1033,91 @@ void submit_bio(struct bio *bio)
 		count_vm_events(PGPGIN, bio_sectors(bio));
 	} else if (bio_op(bio) == REQ_OP_WRITE) {
 		struct bvec_iter iter;
-		struct bio_vec bvec;
-		const int threshold = 10;
+		struct bio_vec   bvec;
+		int  fill         = cobra_fill_pct();
+		int  n_base       = atomic_read(&cobra_n_base);
+		bool congested    = (fill > COBRA_WM_HIGH);
 		bool route_to_cxl = true;
-		int total_dirty = 0;
+		int  total_dirty  = 0;
+		int  num_pages    = 0;
 
-		/* [COBRA-RADAR] 印出觸發落盤的 task 及 bio 大小 */
-		printk_ratelimited(KERN_INFO "[COBRA-RADAR] Write BIO! Size: %u bytes, Task: %s\n",
-				   bio->bi_iter.bi_size, current->comm);
+		/* Refresh N_base / GC state before inspecting any bitmaps. */
+		cobra_update_watermarks(fill);
+
+		printk_ratelimited(KERN_INFO
+			"[COBRA-RADAR] Write BIO size=%u bytes task=%s bwb=%d%% n_base=%d%s\n",
+			bio->bi_iter.bi_size, current->comm,
+			fill, n_base, congested ? " [congested]" : "");
 
 		/*
-		 * 遍歷每個 page，從 page_ext 取出 cobra bitmap。
-		 * 只要有任一 page 的 dirty CL 數超過 threshold，或是
-		 * bitmap 為 0（非 filemap/iomap 路徑寫入，例如 metadata），
-		 * 就保守地走 block path（NVMe）。
+		 * Pass 1 — scan every segment:
+		 *   - consume (atomically read + clear) its dirty bitmap
+		 *   - compute per-page effective threshold (with optional boost)
+		 *   - if any page fails the threshold, the whole BIO goes to NVMe
+		 *
+		 * We must scan ALL pages even after deciding on NVMe, so that
+		 * every bitmap is cleared.  Leaving a stale bitmap on a page
+		 * that ends up on the NVMe path would mis-route the *next*
+		 * writeback for that page.
 		 */
 		bio_for_each_segment(bvec, bio, iter) {
-			struct page *page = bvec.bv_page;
-			u64 bitmap = cobra_get_and_clear_bitmap(page);
+			struct page *page       = bvec.bv_page;
+			u64          bitmap     = cobra_get_and_clear_bitmap(page);
+			int          dirty_count;
+			int          page_thresh;
 
-			if (bitmap != 0) {
-				int dirty_count = hweight64(bitmap);
+			num_pages++;
 
-				total_dirty += dirty_count;
-				printk(KERN_DEBUG "[COBRA-POLICY] Page bitmap: 0x%llx, dirty CLs: %d\n",
-				       bitmap, dirty_count);
-				if (dirty_count > threshold)
-					route_to_cxl = false;
-			} else {
-				/* bitmap 為 0：metadata 或已被前一次 writeback 清掉，走 block path */
-				printk_ratelimited(KERN_DEBUG "[COBRA-RADAR] Page bitmap is 0, forcing block path.\n");
+			if (bitmap == 0) {
+				/*
+				 * Bitmap is zero: page was not written via the
+				 * filemap/iomap dirty-tracking path (e.g. metadata,
+				 * journal, or already-consumed writeback).  The
+				 * conservative choice is always the NVMe block path.
+				 */
+				printk_ratelimited(KERN_DEBUG
+					"[COBRA-RADAR] page %p bitmap=0 — untracked, forcing block path\n",
+					page);
 				route_to_cxl = false;
+				continue;
 			}
+
+			dirty_count = hweight64(bitmap);
+			page_thresh = cobra_page_threshold(n_base, dirty_count, congested);
+			total_dirty += dirty_count;
+
+			printk(KERN_DEBUG
+				"[COBRA-POLICY] page %p bitmap=0x%016llx dirty=%d thresh=%d%s\n",
+				page, bitmap, dirty_count, page_thresh,
+				(congested && dirty_count <= n_base) ? " [boost]" : "");
+
+			if (dirty_count > page_thresh)
+				route_to_cxl = false;
 		}
 
 		count_vm_events(PGPGOUT, bio_sectors(bio));
 
 		if (route_to_cxl) {
 			if (cobra_cxl_ready()) {
-				/*
-				 * [COBRA] BYTE PATH: 所有 page dirty CL 數都在 threshold 以內，
-				 * 且 CXL device 已完成 PCI probe 並 map。
-				 * 用 kmap_local_page() 取得每個 page 的 kernel VA，
-				 * 透過 cobra_cxl_write_sector() 以 memcpy_toio() 寫入 BAR0。
-				 * 完成後呼叫 bio_endio() 通知 FS「寫入已完成」，略過 NVMe。
-				 */
 				struct bvec_iter cxl_iter;
 				struct bio_vec   cxl_bvec;
-				sector_t sector = bio->bi_iter.bi_sector;
+				sector_t sector    = bio->bi_iter.bi_sector;
+				u64      bio_bytes = bio->bi_iter.bi_size;
+
+				/*
+				 * Pass 2 — Byte path execution:
+				 * Write each segment directly to CXL BAR0 via
+				 * memcpy_toio().  This is synchronous in the gem5
+				 * simulation; the SimpleSSD timing model handles the
+				 * CXL + NAND latency accounting independently.
+				 *
+				 * bio_endio() signals I/O completion to the
+				 * filesystem.  The NVMe queue is bypassed entirely.
+				 *
+				 * BWB accounting: add bytes before the write and
+				 * subtract after (POC instantaneous model).
+				 */
+				atomic64_add(bio_bytes, &cobra_bwb_bytes);
 
 				bio_for_each_segment(cxl_bvec, bio, cxl_iter) {
 					void *buf = kmap_local_page(cxl_bvec.bv_page);
@@ -980,17 +1128,25 @@ void submit_bio(struct bio *bio)
 					kunmap_local(buf);
 					sector += cxl_bvec.bv_len >> SECTOR_SHIFT;
 				}
-				printk(KERN_INFO "[COBRA-POLICY] ROUTE -> BYTE PATH (CXL). Total dirty CLs: %d\n",
-				       total_dirty);
+
+				atomic64_sub(bio_bytes, &cobra_bwb_bytes);
+
+				printk(KERN_INFO
+					"[COBRA-POLICY] ROUTE -> BYTE PATH (CXL). "
+					"pages=%d dirty_cls=%d n_base=%d fill=%d%%\n",
+					num_pages, total_dirty, n_base, fill);
 				bio_endio(bio);
 				return;
 			}
-			/* CXL 尚未就緒（開機早期），fallback 到 NVMe，不影響 FS 正確性 */
-			printk_ratelimited(KERN_WARNING "[COBRA] CXL not ready, fallback NVMe\n");
+			/* CXL device not yet probed (early boot): fall through to NVMe. */
+			printk_ratelimited(KERN_WARNING
+				"[COBRA] CXL not ready — NVMe fallback (early boot)\n");
 		}
 
-		printk(KERN_INFO "[COBRA-POLICY] ROUTE -> BLOCK PATH (NVMe). Total dirty CLs: %d\n",
-		       total_dirty);
+		printk(KERN_INFO
+			"[COBRA-POLICY] ROUTE -> BLOCK PATH (NVMe). "
+			"pages=%d dirty_cls=%d n_base=%d fill=%d%%\n",
+			num_pages, total_dirty, n_base, fill);
 	}
 
 	bio_set_ioprio(bio);
