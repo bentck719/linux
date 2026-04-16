@@ -935,33 +935,46 @@ static void bio_set_ioprio(struct bio *bio)
 #define COBRA_THRESH_BOOST	3
 
 /*
- * cobra_bwb_bytes: bytes currently "in-flight" in the BWB.
  * cobra_n_base:    active N_base threshold (TIGHT=4 or RELAX=10).
  * cobra_gc_active: 1 while background GC is running.
  *
- * POC note: cobra_bwb_bytes is decremented immediately after each
- * CXL write completes (memcpy_toio is synchronous in gem5).  A future
- * sprint will replace this with a delayed-drain model that tracks
- * outstanding NAND-flush latency from SimpleSSD.
+ * The BWB fill level is now read directly from the hardware BAR2 MMIO
+ * register via cobra_cxl_bwb_fill_bytes().  The gem5 CxlMemory device
+ * maintains Log_Tail and Log_Head atomically and reports the true
+ * fill as (Log_Tail - Log_Head) * 4096 bytes.  This replaces the Sprint 2
+ * software approximation (cobra_bwb_bytes + immediate add/sub) which was
+ * always ~0 because memcpy_toio is synchronous in the gem5 simulation.
  */
-static atomic64_t cobra_bwb_bytes  = ATOMIC64_INIT(0);
-static atomic_t   cobra_n_base     = ATOMIC_INIT(COBRA_N_BASE_RELAX);
-static atomic_t   cobra_gc_active  = ATOMIC_INIT(0);
+static atomic_t cobra_n_base     = ATOMIC_INIT(COBRA_N_BASE_RELAX);
+static atomic_t cobra_gc_active  = ATOMIC_INIT(0);
 
-/* Returns BWB fill level as an integer percentage in [0, 100]. */
+/**
+ * cobra_fill_pct - read the true BWB fill percentage from hardware.
+ *
+ * Calls cobra_cxl_bwb_fill_bytes() which performs a readq() on the
+ * CxlMemory BAR2 MMIO register.  In the gem5 full-system simulation
+ * this models a real PCIe MMIO read with CXL.mem protocol latency.
+ *
+ * Falls back to 0% (no fill) when the device is not yet probed,
+ * causing the Policy Engine to use the relaxed N_base=10 threshold.
+ */
 static int cobra_fill_pct(void)
 {
-	s64 used = atomic64_read(&cobra_bwb_bytes);
+	u64 fill_bytes;
 
-	if (used <= 0)
+	if (!cobra_cxl_ready())
 		return 0;
-	if (used >= (s64)COBRA_BWB_CAPACITY)
+
+	fill_bytes = cobra_cxl_bwb_fill_bytes();
+	if (fill_bytes == 0)
+		return 0;
+	if (fill_bytes >= COBRA_BWB_CAPACITY)
 		return 100;
 	/*
-	 * No 64-bit overflow: used < 2^28, 100 < 2^7, product < 2^35.
-	 * Right-shift by log2(capacity) gives the exact percentage.
+	 * fill_bytes < 2^28 (clamped at capacity), 100 < 2^7 → product < 2^35.
+	 * Right-shift by COBRA_BWB_CAP_LOG2=28 gives the exact percentage.
 	 */
-	return (int)((u64)used * 100 >> COBRA_BWB_CAP_LOG2);
+	return (int)((u64)fill_bytes * 100 >> COBRA_BWB_CAP_LOG2);
 }
 
 /*
@@ -1101,24 +1114,21 @@ void submit_bio(struct bio *bio)
 			if (cobra_cxl_ready()) {
 				struct bvec_iter cxl_iter;
 				struct bio_vec   cxl_bvec;
-				sector_t sector    = bio->bi_iter.bi_sector;
-				u64      bio_bytes = bio->bi_iter.bi_size;
+				sector_t sector = bio->bi_iter.bi_sector;
 
 				/*
 				 * Pass 2 — Byte path execution:
 				 * Write each segment directly to CXL BAR0 via
-				 * memcpy_toio().  This is synchronous in the gem5
-				 * simulation; the SimpleSSD timing model handles the
-				 * CXL + NAND latency accounting independently.
+				 * memcpy_toio().  The gem5 CxlMemory device intercepts
+				 * this, logs it in the 256MB BWB ring buffer (advancing
+				 * Log_Tail), and accounts for CXL + NAND latency via
+				 * SimpleSSD.  The fill level visible to the next BIO
+				 * via cobra_cxl_bwb_fill_bytes() reflects the true
+				 * (Log_Tail - Log_Head) * 4096 hardware state.
 				 *
 				 * bio_endio() signals I/O completion to the
 				 * filesystem.  The NVMe queue is bypassed entirely.
-				 *
-				 * BWB accounting: add bytes before the write and
-				 * subtract after (POC instantaneous model).
 				 */
-				atomic64_add(bio_bytes, &cobra_bwb_bytes);
-
 				bio_for_each_segment(cxl_bvec, bio, cxl_iter) {
 					void *buf = kmap_local_page(cxl_bvec.bv_page);
 
@@ -1128,8 +1138,6 @@ void submit_bio(struct bio *bio)
 					kunmap_local(buf);
 					sector += cxl_bvec.bv_len >> SECTOR_SHIFT;
 				}
-
-				atomic64_sub(bio_bytes, &cobra_bwb_bytes);
 
 				printk(KERN_INFO
 					"[COBRA-POLICY] ROUTE -> BYTE PATH (CXL). "
