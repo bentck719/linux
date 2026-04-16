@@ -190,13 +190,21 @@ static inline struct page_ext *page_ext_iter_get(const struct page_ext_iter *ite
 /* ====================================== */
 /* COBRA Architecture Sub-page Tracking   */
 /* ====================================== */
+#include <linux/atomic.h>
+
+/*
+ * Per-page COBRA state embedded in page_ext.
+ * dirty_bitmap: each bit represents one 64-byte cacheline within a 4KB page
+ * (64 cachelines total). atomic64_t ensures thread-safe mark/clear/xchg.
+ */
 struct cobra_page_state {
-    u64 dirty_bitmap;
+	atomic64_t dirty_bitmap;
 };
 
 extern void cobra_mark_cacheline_dirty(struct page *page, int cacheline_index);
-extern u64 cobra_get_and_clear_bitmap(struct page *page);
-extern u64 cobra_read_bitmap(struct page *page);
+extern u64  cobra_get_and_clear_bitmap(struct page *page);
+extern u64  cobra_read_bitmap(struct page *page);
+extern void cobra_clear_bitmap(struct page *page);
 #else /* !CONFIG_PAGE_EXTENSION */
 struct page_ext;
 
@@ -244,12 +252,16 @@ static inline void cobra_mark_cacheline_dirty(struct page *page, int cacheline_i
 
 static inline u64 cobra_get_and_clear_bitmap(struct page *page)
 {
-    return 0;
+	return 0;
 }
 
-static inline u64 cobra_read_bitmap(struct page *page) 
+static inline u64 cobra_read_bitmap(struct page *page)
 {
-    return 0;
+	return 0;
+}
+
+static inline void cobra_clear_bitmap(struct page *page)
+{
 }
 
 #endif /* CONFIG_PAGE_EXTENSION */

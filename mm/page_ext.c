@@ -607,60 +607,103 @@ void page_ext_put(struct page_ext *page_ext)
 /* ========================================= */
 #include <linux/export.h>
 
+/*
+ * cobra_mark_cacheline_dirty - atomically set one cacheline's dirty bit.
+ * @page:             the page whose bitmap to update
+ * @cacheline_index:  0-63, index of the 64-byte cacheline within the 4KB page
+ *
+ * Called from filemap.c and iomap/buffered-io.c while the folio lock is held,
+ * but uses atomic64_or() so it is safe even if the locking context changes.
+ */
 void cobra_mark_cacheline_dirty(struct page *page, int cacheline_index)
 {
-    struct page_ext *ext;
-    struct cobra_page_state *state;
+	struct page_ext *ext;
+	struct cobra_page_state *state;
 
-    if (unlikely(cacheline_index < 0 || cacheline_index >= 64))
-        return;
+	if (unlikely(cacheline_index < 0 || cacheline_index >= 64))
+		return;
 
-    ext = page_ext_get(page);
-    if (unlikely(!ext))
-        return;
+	ext = page_ext_get(page);
+	if (unlikely(!ext))
+		return;
 
-    /* 使用核心提供的巨集，自動利用 ops 內的 offset 找到我們的空間 */
-    state = page_ext_data(ext, &cobra_ops);
-    state->dirty_bitmap |= (1ULL << cacheline_index);
+	state = page_ext_data(ext, &cobra_ops);
+	atomic64_or(1ULL << cacheline_index, &state->dirty_bitmap);
 
-    page_ext_put(ext);
+	page_ext_put(ext);
 }
 EXPORT_SYMBOL(cobra_mark_cacheline_dirty);
 
+/*
+ * cobra_get_and_clear_bitmap - atomically consume the dirty bitmap.
+ * @page: the page to read and clear
+ *
+ * Returns the previous bitmap value. Uses atomic64_xchg() to guarantee that
+ * a concurrent mark racing with writeback cannot lose a dirty bit: either the
+ * bit is captured in this xchg (and will be written to CXL), or it lands in
+ * the next writeback cycle.
+ */
 u64 cobra_get_and_clear_bitmap(struct page *page)
 {
-    struct page_ext *ext;
-    struct cobra_page_state *state;
-    u64 ret = 0;
+	struct page_ext *ext;
+	struct cobra_page_state *state;
+	u64 ret;
 
-    ext = page_ext_get(page);
-    if (unlikely(!ext))
-        return 0;
+	ext = page_ext_get(page);
+	if (unlikely(!ext))
+		return 0;
 
-    state = page_ext_data(ext, &cobra_ops);
-    ret = state->dirty_bitmap;
-    state->dirty_bitmap = 0; // 讀取後清空
+	state = page_ext_data(ext, &cobra_ops);
+	ret = (u64)atomic64_xchg(&state->dirty_bitmap, 0);
 
-    page_ext_put(ext);
-    return ret;
+	page_ext_put(ext);
+	return ret;
 }
 EXPORT_SYMBOL(cobra_get_and_clear_bitmap);
 
+/*
+ * cobra_read_bitmap - non-destructive read of the dirty bitmap.
+ * For diagnostic / POC logging only; does not clear bits.
+ */
 u64 cobra_read_bitmap(struct page *page)
 {
-    struct page_ext *ext;
-    struct cobra_page_state *state;
-    u64 ret = 0;
+	struct page_ext *ext;
+	struct cobra_page_state *state;
+	u64 ret;
 
-    ext = page_ext_get(page);
-    if (unlikely(!ext))
-        return 0;
+	ext = page_ext_get(page);
+	if (unlikely(!ext))
+		return 0;
 
-    state = page_ext_data(ext, &cobra_ops);
-    ret = state->dirty_bitmap; // 純讀取不清空，供 POC 驗證使用
+	state = page_ext_data(ext, &cobra_ops);
+	ret = (u64)atomic64_read(&state->dirty_bitmap);
 
-    page_ext_put(ext);
-    return ret;
+	page_ext_put(ext);
+	return ret;
 }
 EXPORT_SYMBOL(cobra_read_bitmap);
+
+/*
+ * cobra_clear_bitmap - zero the dirty bitmap unconditionally.
+ * @page: the page whose bitmap to clear
+ *
+ * Called from __free_pages_prepare() to prevent dirty-state inheritance
+ * when a page returns to the buddy allocator and is later re-allocated
+ * for a different purpose.
+ */
+void cobra_clear_bitmap(struct page *page)
+{
+	struct page_ext *ext;
+	struct cobra_page_state *state;
+
+	ext = page_ext_get(page);
+	if (unlikely(!ext))
+		return;
+
+	state = page_ext_data(ext, &cobra_ops);
+	atomic64_set(&state->dirty_bitmap, 0);
+
+	page_ext_put(ext);
+}
+EXPORT_SYMBOL(cobra_clear_bitmap);
 /* ========================================= */

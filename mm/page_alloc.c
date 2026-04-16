@@ -1403,6 +1403,14 @@ __always_inline bool __free_pages_prepare(struct page *page,
 		for (i = 1; i < (1 << order); i++) {
 			if (compound)
 				bad += free_tail_page_prepare(page, page + i);
+			/*
+			 * [COBRA] Zero the sub-page dirty bitmap for every tail
+			 * page before it re-enters the buddy allocator.  Prevents
+			 * stale cacheline-dirty bits from being inherited by a
+			 * future allocator that has no relation to the original
+			 * writer.
+			 */
+			cobra_clear_bitmap(page + i);
 			if (is_check_pages_enabled()) {
 				if (free_page_is_bad(page + i)) {
 					bad++;
@@ -1431,6 +1439,12 @@ __always_inline bool __free_pages_prepare(struct page *page,
 	page->flags.f &= ~PAGE_FLAGS_CHECK_AT_PREP;
 	page->private = 0;
 	reset_page_owner(page, order);
+	/*
+	 * [COBRA] Zero the sub-page dirty bitmap on the head page.
+	 * Tail pages are cleared in the order > 0 loop above.
+	 * Must happen before the page becomes visible to the buddy allocator.
+	 */
+	cobra_clear_bitmap(page);
 	page_table_check_free(page, order);
 	pgalloc_tag_sub(page, 1 << order);
 
