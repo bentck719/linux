@@ -50,8 +50,66 @@
 #include "blk-cgroup.h"
 #include "blk-throttle.h"
 #include "blk-ioprio.h"
+#include <linux/page_ext.h>
+#include <linux/seq_file.h>
+#include <linux/atomic.h>
 
 struct dentry *blk_debugfs_root;
+
+/* COBRA: histogram[n] counts pages with exactly n dirty cachelines (0..64) */
+atomic64_t cobra_cl_histogram[65];
+EXPORT_SYMBOL(cobra_cl_histogram);
+
+static int cobra_histogram_show(struct seq_file *m, void *v)
+{
+	int i;
+
+	for (i = 0; i <= 64; i++)
+		seq_printf(m, "%d: %lld\n", i, atomic64_read(&cobra_cl_histogram[i]));
+	return 0;
+}
+
+static int cobra_histogram_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, cobra_histogram_show, NULL);
+}
+
+static ssize_t cobra_histogram_write(struct file *file, const char __user *ubuf,
+				     size_t count, loff_t *ppos)
+{
+	char buf[4];
+	int i;
+
+	if (count == 0 || copy_from_user(buf, ubuf, min(count, sizeof(buf) - 1)))
+		return -EFAULT;
+	buf[min(count, sizeof(buf) - 1)] = '\0';
+
+	if (buf[0] == '0') {
+		for (i = 0; i <= 64; i++)
+			atomic64_set(&cobra_cl_histogram[i], 0);
+	}
+	return count;
+}
+
+static const struct file_operations cobra_histogram_fops = {
+	.owner   = THIS_MODULE,
+	.open    = cobra_histogram_open,
+	.read    = seq_read,
+	.write   = cobra_histogram_write,
+	.llseek  = seq_lseek,
+	.release = single_release,
+};
+
+static int __init cobra_debugfs_init(void)
+{
+	struct dentry *cobra_dir;
+
+	cobra_dir = debugfs_create_dir("cobra", NULL);
+	debugfs_create_file("cl_histogram", 0644, cobra_dir, NULL,
+			    &cobra_histogram_fops);
+	return 0;
+}
+late_initcall(cobra_debugfs_init);
 
 EXPORT_TRACEPOINT_SYMBOL_GPL(block_bio_remap);
 EXPORT_TRACEPOINT_SYMBOL_GPL(block_rq_remap);
@@ -861,6 +919,16 @@ void submit_bio(struct bio *bio)
 		task_io_account_read(bio->bi_iter.bi_size);
 		count_vm_events(PGPGIN, bio_sectors(bio));
 	} else if (bio_op(bio) == REQ_OP_WRITE) {
+		struct bvec_iter iter;
+		struct bio_vec bvec;
+
+		bio_for_each_segment(bvec, bio, iter) {
+			struct page *page = bvec.bv_page;
+			u64 bitmap = cobra_get_and_clear_bitmap(page);
+			int dirty_count = hweight64(bitmap);
+
+			atomic64_inc(&cobra_cl_histogram[dirty_count]);
+		}
 		count_vm_events(PGPGOUT, bio_sectors(bio));
 	}
 

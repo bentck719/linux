@@ -17,6 +17,7 @@
 #include <linux/bio.h>
 #include <linux/sched/signal.h>
 #include <linux/migrate.h>
+#include <linux/page_ext.h>
 #include "trace.h"
 
 #include "../internal.h"
@@ -925,6 +926,16 @@ retry:
 			flush_dcache_folio(folio);
 
 		copied = copy_folio_from_iter_atomic(folio, offset, bytes, i);
+
+		if (copied > 0) {
+			int cl;
+			int start_cl = offset / 64;
+			int end_cl = (offset + copied - 1) / 64;
+
+			for (cl = start_cl; cl <= end_cl; cl++)
+				cobra_mark_cacheline_dirty(&folio->page, cl);
+		}
+
 		status = iomap_write_end(iter, pos, bytes, copied, folio);
 
 		if (unlikely(copied != status))

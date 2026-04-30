@@ -30,6 +30,7 @@
 #include <linux/error-injection.h>
 #include <linux/hash.h>
 #include <linux/writeback.h>
+#include <linux/page_ext.h>
 #include <linux/backing-dev.h>
 #include <linux/pagevec.h>
 #include <linux/security.h>
@@ -3937,6 +3938,15 @@ again:
 
 		copied = copy_page_from_iter_atomic(page, offset, bytes, i);
 		flush_dcache_page(page);
+
+		if (copied > 0) {
+			int cl;
+			int start_cl = offset / 64;
+			int end_cl = (offset + copied - 1) / 64;
+
+			for (cl = start_cl; cl <= end_cl; cl++)
+				cobra_mark_cacheline_dirty(page, cl);
+		}
 
 		status = a_ops->write_end(file, mapping, pos, bytes, copied,
 						page, fsdata);

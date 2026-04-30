@@ -75,6 +75,25 @@ static struct page_ext_operations page_idle_ops __initdata = {
 };
 #endif
 
+/* ========================================= */
+/* 1. 宣告 COBRA 的操作結構與分配邏輯        */
+/* ========================================= */
+static bool need_cobra_ext(void)
+{
+    return true; // 強制開啟 COBRA 的追蹤空間分配
+}
+
+static void init_cobra_ext(void)
+{
+    // 目前 POC 階段不需額外初始化動作
+}
+
+static struct page_ext_operations cobra_ops = {
+    .size = sizeof(struct cobra_page_state),
+    .need = need_cobra_ext,
+    .init = init_cobra_ext,
+};
+
 static struct page_ext_operations *page_ext_ops[] __initdata = {
 #ifdef CONFIG_PAGE_OWNER
 	&page_owner_ops,
@@ -85,6 +104,10 @@ static struct page_ext_operations *page_ext_ops[] __initdata = {
 #ifdef CONFIG_PAGE_TABLE_CHECK
 	&page_table_check_ops,
 #endif
+	/* ========================================= */
+    /* 2. 註冊 COBRA 結構                        */
+    /* ========================================= */
+	&cobra_ops,
 };
 
 unsigned long page_ext_size;
@@ -532,3 +555,66 @@ void page_ext_put(struct page_ext *page_ext)
 
 	rcu_read_unlock();
 }
+
+/* ========================================= */
+/* 3. COBRA 讀寫 API 實作區                  */
+/* ========================================= */
+#include <linux/export.h>
+
+void cobra_mark_cacheline_dirty(struct page *page, int cacheline_index)
+{
+    struct page_ext *ext;
+    struct cobra_page_state *state;
+
+    if (unlikely(cacheline_index < 0 || cacheline_index >= 64))
+        return;
+
+    ext = page_ext_get(page);
+    if (unlikely(!ext))
+        return;
+
+    /* 使用核心提供的巨集，自動利用 ops 內的 offset 找到我們的空間 */
+    state = page_ext_data(ext, &cobra_ops);
+    state->dirty_bitmap |= (1ULL << cacheline_index);
+
+    page_ext_put(ext);
+}
+EXPORT_SYMBOL(cobra_mark_cacheline_dirty);
+
+u64 cobra_get_and_clear_bitmap(struct page *page)
+{
+    struct page_ext *ext;
+    struct cobra_page_state *state;
+    u64 ret = 0;
+
+    ext = page_ext_get(page);
+    if (unlikely(!ext))
+        return 0;
+
+    state = page_ext_data(ext, &cobra_ops);
+    ret = state->dirty_bitmap;
+    state->dirty_bitmap = 0; // 讀取後清空
+
+    page_ext_put(ext);
+    return ret;
+}
+EXPORT_SYMBOL(cobra_get_and_clear_bitmap);
+
+u64 cobra_read_bitmap(struct page *page)
+{
+    struct page_ext *ext;
+    struct cobra_page_state *state;
+    u64 ret = 0;
+
+    ext = page_ext_get(page);
+    if (unlikely(!ext))
+        return 0;
+
+    state = page_ext_data(ext, &cobra_ops);
+    ret = state->dirty_bitmap; // 純讀取不清空，供 POC 驗證使用
+
+    page_ext_put(ext);
+    return ret;
+}
+EXPORT_SYMBOL(cobra_read_bitmap);
+/* ========================================= */
