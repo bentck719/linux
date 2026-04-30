@@ -58,7 +58,7 @@
 struct dentry *blk_debugfs_root;
 
 /* COBRA: histogram[n] counts pages with exactly n dirty cachelines (0..64) */
-static atomic64_t cobra_cl_histogram[65];
+atomic64_t cobra_cl_histogram[65];
 EXPORT_SYMBOL(cobra_cl_histogram);
 
 static int cobra_histogram_show(struct seq_file *m, void *v)
